@@ -1,0 +1,1 @@
+Swipes that start on Stories now scroll the feed, Home and DM links open faster, and loading indicators match what is on screen.

@@ -133,6 +133,10 @@ function scrollToTop() {
     if (document.scrollingElement) {
       document.scrollingElement.scrollTo({ top: 0, behavior: "smooth" });
     }
+    // The DM inbox scrolls its own list, not the document (see publishScroll).
+    if (innerScroller && innerScroller.isConnected && innerScroller.scrollTop > 0) {
+      innerScroller.scrollTo({ top: 0, behavior: "smooth" });
+    }
   } catch (error) {
     dmgramLog("error", error && error.stack ? error.stack : error);
   }
@@ -175,6 +179,11 @@ function setStrip(px) {
   }
   const css = ":root{--dmgram-strip:" + value + "px}";
   if (style.textContent !== css) style.textContent = css;
+  // The strip height is also where scroll reports stop (publishScrollY): send the offset again for the new cap.
+  if (CONFIG.surface === "FEED" && typeof publishScrollY === "function") {
+    lastScrollY = -1;
+    publishScrollY();
+  }
 }
 
 function setSystemDark(dark) {
@@ -217,7 +226,10 @@ let atTop = true;
 // last vertically scrolling box, or native sees "at top" mid-list and turns every
 // upward drag into pull-to-refresh.
 let innerScroller = null;
+// Last scroll of any kind: the nav-bar scan (slowScan) waits for the page to come to rest.
+let lastScrollAt = -Infinity;
 function publishScroll(event) {
+  lastScrollAt = performance.now();
   const target = event && event.target;
   if (target && target.nodeType === 1 && target !== document.scrollingElement && target.scrollHeight > target.clientHeight + 1) {
     innerScroller = target;
@@ -233,8 +245,9 @@ function publishScroll(event) {
 document.addEventListener("scroll", publishScroll, true);
 
 // FEED only: native moves the stories strip with the feed, so report the offset at most once per frame.
-// Past the cap the strip is fully off screen and nothing more needs to be sent.
-const SCROLL_CAP = 1000;
+// Past the strip's height (CONFIG.strip) the strip is fully off screen and nothing more needs to be sent.
+// Before the tray was ever measured there is no strip on screen; NO_STRIP_CAP keeps the reports bounded.
+const NO_STRIP_CAP = 400;
 let lastScrollY = -1;
 let scrollYScheduled = false;
 function publishScrollY() {
@@ -243,7 +256,8 @@ function publishScrollY() {
   requestAnimationFrame(() => {
     scrollYScheduled = false;
     const raw = window.scrollY || (document.scrollingElement && document.scrollingElement.scrollTop) || 0;
-    const y = Math.max(0, Math.min(SCROLL_CAP, Math.round(raw)));
+    const cap = CONFIG.strip > 0 ? CONFIG.strip : NO_STRIP_CAP;
+    const y = Math.max(0, Math.min(cap, Math.round(raw)));
     if (y === lastScrollY) return;
     lastScrollY = y;
     window.__dmgramPost({ type: "scrollY", y });
@@ -278,6 +292,8 @@ let lastUsername = "";
 let reservedFor = null;
 let reservedNames = new Set();
 function publishUsername() {
+  // Found once per page load: switching accounts reloads the page, which starts over.
+  if (lastUsername) return;
   if (reservedFor !== CONFIG.rules) {
     reservedFor = CONFIG.rules;
     reservedNames = new Set(((CONFIG.rules && CONFIG.rules.reserved) || []).map((name) => String(name).toLowerCase()));
@@ -296,7 +312,6 @@ function publishUsername() {
     const match = (link.getAttribute("href") || "").match(/^\/([A-Za-z0-9._]{1,30})\/?$/);
     if (!match) continue;
     if (reserved.has(match[1].toLowerCase())) continue;
-    if (match[1] === lastUsername) return;
     lastUsername = match[1];
     window.__dmgramPost({ type: "username", value: match[1] });
     return;
@@ -376,7 +391,34 @@ function publishActivity() {
   window.__dmgramPost({ type: "activity", dot });
 }
 
+// The Following feed is usable once a post's photo or video has actually painted, not when its (still empty)
+// article exists. Small images (the author's avatar) don't count.
+function feedPostVisible() {
+  const articles = document.querySelectorAll("article");
+  const width = window.innerWidth || 0;
+  for (let i = 0; i < articles.length && i < 3; i += 1) {
+    for (const media of articles[i].querySelectorAll("img, video")) {
+      const painted = media.tagName === "VIDEO" ? media.readyState >= 2 : media.complete && media.naturalWidth > 0;
+      if (painted && media.getBoundingClientRect().width >= width * 0.5) return true;
+    }
+  }
+  return false;
+}
+
 let readyKey = "";
+function readyPending() {
+  const route = (window.__dmgram && window.__dmgram.route) || "";
+  return readyKey !== route + location.pathname + location.search;
+}
+
+// Image and video loads change no DOM, so the mutation-driven check would miss the first photo painting.
+function onMediaLoad(event) {
+  const tag = event.target && event.target.tagName;
+  if ((tag === "IMG" || tag === "VIDEO") && readyPending()) scheduleScan();
+}
+document.addEventListener("load", onMediaLoad, true);
+document.addEventListener("loadeddata", onMediaLoad, true);
+
 function publishReady() {
   const route = (window.__dmgram && window.__dmgram.route) || "";
   const key = route + location.pathname + location.search;
@@ -384,7 +426,9 @@ function publishReady() {
   // innerText forces a layout: only the routes that need the page text pay for it.
   const longText = () => ((document.body && document.body.innerText) || "").length > 40;
   let ready = false;
-  if (route === "HOME_FEED") {
+  if (route === "HOME_FEED" && CONFIG.surface === "FEED") {
+    ready = feedPostVisible();
+  } else if (route === "HOME_FEED") {
     ready = !!document.querySelector("article, [aria-label^='Story by '], [aria-label*='Your story' i]");
   } else if (route === "DIRECT_INBOX" || route === "DIRECT_THREAD") {
     ready = !!document.querySelector("[role='textbox'], textarea") || longText();
@@ -406,11 +450,18 @@ function publishReady() {
 
 // Username, avatar and the two badges walk Instagram's nav bar. The page changes on every frame while it
 // scrolls or the user types, so these run at most every SLOW_SCAN_MS, with a trailing run for the last change.
+// A fling also waits: none of them change while the user scrolls, and the walks cost frame time mid-fling.
 const SLOW_SCAN_MS = 250;
+const SCROLL_IDLE_MS = 200;
 let slowScanAt = 0;
 let slowScanTimer = 0;
 function slowScan() {
   slowScanTimer = 0;
+  const busy = SCROLL_IDLE_MS - (performance.now() - lastScrollAt);
+  if (busy > 0) {
+    slowScanTimer = setTimeout(slowScan, busy);
+    return;
+  }
   slowScanAt = performance.now();
   publishUsername();
   publishAvatar();
@@ -426,9 +477,11 @@ function scheduleScan() {
     scanScheduled = false;
     publishTheme();
     publishReady();
+    // One pending scan at a time: while the page scrolls, slowScan keeps re-arming its own timer.
+    if (slowScanTimer) return;
     const wait = SLOW_SCAN_MS - (performance.now() - slowScanAt);
     if (wait <= 0) slowScan();
-    else if (!slowScanTimer) slowScanTimer = setTimeout(slowScan, wait);
+    else slowScanTimer = setTimeout(slowScan, wait);
   });
 }
 

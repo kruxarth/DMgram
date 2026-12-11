@@ -70,9 +70,9 @@ class MainActivity : ComponentActivity() {
     private var night by mutableStateOf(false)
     private var frame by mutableStateOf(FrameUi())
     private var featuresSupported = false
-    private var homeReady = false
+    /** The screen being opened has usable content; until then (at most SPLASH_MS) the splash stays. */
+    private var contentReady = false
     private var splashStarted = 0L
-    private var webContainer: FrameLayout? = null
     private var controller: TabController? = null
     private var media: app.dmgram.web.MediaRequests? = null
 
@@ -83,12 +83,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         night = isDark()
         splash.setKeepOnScreenCondition {
-            !homeReady && SystemClock.uptimeMillis() - splashStarted < SPLASH_MS
+            !contentReady && SystemClock.uptimeMillis() - splashStarted < SPLASH_MS
         }
         featuresSupported = requiredFeatures()
         logFeatureSupport()
         if (!featuresSupported) {
-            homeReady = true
+            contentReady = true
             setContent {
                 DMGramTheme(dark = night) {
                     ErrorState(ErrorKind.WEBVIEW_UPDATE, onRetry = ::openWebViewStore)
@@ -101,14 +101,13 @@ class MainActivity : ComponentActivity() {
         // child clip once translated, so clip at the render node: nothing may draw over the header.
         container.outlineProvider = ViewOutlineProvider.BOUNDS
         container.clipToOutline = true
-        webContainer = container
         val requests = app.dmgram.web.MediaRequests(this)
         media = requests
         val tabs = TabController(
             activity = this,
             container = container,
             media = requests,
-            onHomeReady = { homeReady = true },
+            onReady = { contentReady = true },
             onChanged = { frame = controller?.snapshot() ?: FrameUi() },
         )
         controller = tabs
@@ -177,7 +176,6 @@ class MainActivity : ComponentActivity() {
         media = null
         controller?.destroyAll()
         controller = null
-        webContainer = null
         super.onDestroy()
     }
 

@@ -107,15 +107,6 @@ a[href*="threads.net"] {
   display: none !important;
 }
 
-/* ---- Home feed end ---- */
-
-/* After "You're all caught up" nothing else loads, so a spinner under it would
-   look like a stuck page. The feed simply ends at the check mark. */
-html[data-dmgram-path="/"][data-dmgram-caught] [role="progressbar"],
-html[data-dmgram-path="/"][data-dmgram-caught] :has(> [role="progressbar"]:only-child) {
-  display: none !important;
-}
-
 /* ---- Loading ---- */
 
 /* Instagram's web splash (logo, "from Meta"). Keep its themed background as a

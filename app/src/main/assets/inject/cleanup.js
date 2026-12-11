@@ -423,11 +423,13 @@ function scanNode(node) {
 
 function flush() {
   scheduled = false;
+  // Timed from here: the nav and tray lookups are part of this frame's cost too.
+  const started = performance.now();
   markChrome();
   markTray();
-  const started = performance.now();
+  const scanStarted = performance.now();
   // Bounded by time only: a fixed node count let the queue fall behind a long scroll.
-  while (pendingAt < pending.length && performance.now() - started < SCAN_BUDGET_MS) {
+  while (pendingAt < pending.length && performance.now() - scanStarted < SCAN_BUDGET_MS) {
     scanNode(takePending());
   }
   if (pendingAt >= pending.length) {

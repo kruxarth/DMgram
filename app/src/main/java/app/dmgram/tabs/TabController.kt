@@ -13,6 +13,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -58,6 +59,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -65,7 +67,8 @@ class TabController(
     private val activity: ComponentActivity,
     private val container: FrameLayout,
     private val media: app.dmgram.web.MediaRequests,
-    private val onHomeReady: () -> Unit,
+    /** The screen the user is looking at has usable content (releases the splash). */
+    private val onReady: () -> Unit,
     private val onChanged: () -> Unit,
 ) {
     private val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -78,6 +81,13 @@ class TabController(
     /** Home's second WebView: Instagram's normal home, trimmed to the stories tray, above the Following feed. */
     private val stories = Slot(Tab.HOME, Surface.STORIES)
     private val density = activity.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
+
+    /** A touch on the stories tray, held until it is clearly a tap, a sideways swipe, or a vertical drag. */
+    private var stripDown: MotionEvent? = null
+
+    /** The current tray touch turned out vertical: it belongs to the feed below, which gets the rest of it. */
+    private var stripHandoff = false
 
     /** Stories tray height in dp (0 until measured once); the strip's height and the feed's top spacer. */
     private var trayDp = 0
@@ -95,6 +105,13 @@ class TabController(
     private var avatar: ImageBitmap? = null
     private var titleUnread: Int? = null
     private var refreshing = false
+
+    /** The page a pull or reselect reloaded; only it ends the spinner (on Home: Following, not the stories strip). */
+    private var refreshSlot: Slot? = null
+    private val refreshTimeout = Runnable {
+        endRefresh()
+        publish()
+    }
     private var blockedVisible = false
     private var aboutOpen = false
 
@@ -111,7 +128,17 @@ class TabController(
     private var updateDismissed = false
     private var checkingUpdate = false
     private var foreground = true
+
+    /** Home's first post is on screen (or Home has had long enough): DMs may now load in the background. */
     private var homeLoaded = false
+
+    /** A cold DM link: Home's two pages wait until the thread is up, so they don't compete with it. */
+    private var homeDeferred = false
+    private val preloadDms = Runnable {
+        homeLoaded = true
+        maybePreloadDms()
+    }
+    private val loadHome = Runnable { loadDeferredHome() }
     private var blockedAt = 0L
     private var hideNotice: Runnable? = null
     private val titlePattern = Regex("""^\((\d+)\)""")
@@ -126,10 +153,26 @@ class TabController(
         loggedIn = LoginState.isLoggedIn()
         trayDp = prefs.getInt(KEY_TRAY_DP, 0).coerceIn(0, 400)
         createEnabled = prefs.getBoolean(KEY_CREATE, true)
-        create(Tab.HOME, load = true)
-        if (loggedIn) createSlot(stories, load = true)
+        val dmLink = loggedIn && !incoming.isNullOrBlank() &&
+            decideIncoming(incoming, compiled).route.let { it == RouteClass.DIRECT_INBOX || it == RouteClass.DIRECT_THREAD }
+        homeDeferred = dmLink
+        create(Tab.HOME, load = !dmLink)
+        if (loggedIn) createSlot(stories, load = !dmLink)
         if (!incoming.isNullOrBlank()) openIncoming(incoming)
+        if (dmLink) main.postDelayed(loadHome, HOME_DEFER_MAX_MS)
+        // DMs load in the background once Home's first post is up (sooner, see Ready), or after this at the latest.
+        if (loggedIn) main.postDelayed(preloadDms, DM_PRELOAD_MAX_MS)
         publish()
+    }
+
+    /** Starts Home's deferred pages: when the DM link is up, when Home is opened, or after HOME_DEFER_MAX_MS. */
+    private fun loadDeferredHome() {
+        main.removeCallbacks(loadHome)
+        if (!homeDeferred) return
+        homeDeferred = false
+        val feed = slots.getValue(Tab.HOME)
+        rootOfSlot(feed)?.let { feed.web?.loadUrl(it) }
+        stories.web?.loadUrl(STORIES_URL)
     }
 
     fun snapshot(): FrameUi {
@@ -137,17 +180,14 @@ class TabController(
         val chrome = visualChrome()
         return FrameUi(
             tab = current,
-            loggedIn = loggedIn,
             showTabBar = chrome.showTabBar,
             showHomeHeader = chrome.showHomeHeader,
             fullScreen = chrome.fullScreen,
-            pullToRefresh = chrome.pullToRefresh,
             progress = slot.progress,
             ready = slot.ready,
             unread = homeUnread ?: titleUnread ?: 0,
             activity = activityDot,
             avatar = avatar,
-            refreshing = refreshing,
             blockedVisible = blockedVisible,
             aboutOpen = aboutOpen,
             createEnabled = createEnabled,
@@ -169,6 +209,7 @@ class TabController(
             return
         }
         if (slots.getValue(tab).web == null) create(tab, load = true)
+        if (tab == Tab.HOME) loadDeferredHome()
         if (tab != current) {
             eval(slots.getValue(current).web, "pauseMedia()")
             if (current == Tab.HOME) eval(stories.web, "pauseMedia()")
@@ -203,7 +244,7 @@ class TabController(
             eval(web, "scrollToTop()")
         } else {
             slot.ready = false
-            refreshing = true
+            startRefresh(slot)
             web.reload()
             if (tab == Tab.HOME) stories.web?.reload()
             publish()
@@ -454,6 +495,10 @@ class TabController(
     fun destroyAll() {
         jobs.cancel()
         hideNotice?.let { main.removeCallbacks(it) }
+        main.removeCallbacks(preloadDms)
+        main.removeCallbacks(loadHome)
+        main.removeCallbacks(refreshTimeout)
+        resetStripTouch()
         for (tab in Tab.entries) destroy(tab)
         destroySlot(stories)
     }
@@ -526,6 +571,73 @@ class TabController(
         val web = stories.web ?: return
         val offset = if (storiesExpanded() || createOpen) 0f else -min(feedY * density, stripPx().toFloat())
         if (web.translationY != offset) web.translationY = offset
+    }
+
+    /**
+     * Touches on the stories tray. Taps and sideways swipes stay with the tray. A drag that is clearly vertical is
+     * cancelled in the tray and replayed into the feed's pull-to-refresh container from its first point, so the feed
+     * scrolls, flings and refreshes exactly as if the finger had started on a post.
+     */
+    private fun onStripTouch(web: WebView, event: MotionEvent): Boolean {
+        val target = slots.getValue(Tab.HOME).swipe
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            resetStripTouch()
+            if (!storiesExpanded() && !createOpen && target != null && target.visibility == View.VISIBLE) {
+                stripDown = MotionEvent.obtain(event)
+            }
+            return false
+        }
+        val down = stripDown ?: return false
+        if (target == null) {
+            resetStripTouch()
+            return false
+        }
+        val end = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+        if (stripHandoff) {
+            forwardToFeed(web, target, event)
+            if (end) resetStripTouch()
+            return true
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val dx = abs(event.x - down.x)
+                val dy = abs(event.y - down.y)
+                if (dx <= touchSlop && dy <= touchSlop) return false
+                if (dy <= dx) {
+                    // Sideways: the tray's own swipe. Stop watching this touch.
+                    resetStripTouch()
+                    return false
+                }
+                stripHandoff = true
+                val cancel = MotionEvent.obtain(event)
+                cancel.action = MotionEvent.ACTION_CANCEL
+                web.onTouchEvent(cancel)
+                cancel.recycle()
+                forwardToFeed(web, target, down)
+                forwardToFeed(web, target, event)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> resetStripTouch()
+            else -> if (end) resetStripTouch()
+        }
+        return false
+    }
+
+    /** The event in the tray's coordinates, moved into the feed container's (the tray may be partly scrolled away). */
+    private fun forwardToFeed(web: WebView, target: View, event: MotionEvent) {
+        val copy = MotionEvent.obtain(event)
+        copy.offsetLocation(
+            web.left + web.translationX - target.left - target.translationX,
+            web.top + web.translationY - target.top - target.translationY,
+        )
+        target.dispatchTouchEvent(copy)
+        copy.recycle()
+    }
+
+    private fun resetStripTouch() {
+        stripDown?.recycle()
+        stripDown = null
+        stripHandoff = false
     }
 
     /** A profile, post or thread tapped inside the strip opens in the feed below it. */
@@ -615,6 +727,7 @@ class TabController(
             },
             onMainFrameError = { offline ->
                 slot.loadError = if (offline) ErrorKind.OFFLINE else ErrorKind.LOAD
+                if (slot === refreshSlot) endRefresh()
                 publish()
             },
         )
@@ -630,6 +743,8 @@ class TabController(
                 Gravity.TOP,
             )
             web.visibility = View.INVISIBLE
+            // The tray page can't scroll vertically, so a vertical drag starting on it would go nowhere.
+            web.setOnTouchListener { _, event -> onStripTouch(web, event) }
             container.addView(web)
             slot.web = web
             slot.chrome = chrome
@@ -749,9 +864,17 @@ class TabController(
             is BridgeEvent.Scroll -> slot.atTop = event.atTop
             BridgeEvent.Ready -> {
                 slot.ready = true
-                refreshing = false
-                slot.swipe?.isRefreshing = false
-                if (slot.tab == Tab.HOME && slot.surface == Surface.FEED) onHomeReady()
+                if (slot === refreshSlot) endRefresh()
+                if (slot.surface != Surface.STORIES && slot.tab == current) onReady()
+                if (slot.tab == Tab.HOME && slot.surface == Surface.FEED && !homeLoaded) {
+                    // The first post is up: DMs can load now without competing with it.
+                    main.removeCallbacks(preloadDms)
+                    main.postDelayed(preloadDms, DM_PRELOAD_DELAY_MS)
+                }
+                if (slot.tab == Tab.DMS && homeDeferred) {
+                    main.removeCallbacks(loadHome)
+                    main.postDelayed(loadHome, HOME_AFTER_DM_MS)
+                }
             }
             is BridgeEvent.Log -> Log.i(DMGramApp.TAG, "${event.level} ${event.msg}")
             BridgeEvent.CreateClosed -> if (slot.surface == Surface.STORIES && createOpen) {
@@ -887,10 +1010,6 @@ class TabController(
             NavAction.Feed -> handoff(url)
             else -> slot.rewinding = false
         }
-        if (slot.tab == Tab.HOME) {
-            homeLoaded = true
-            maybePreloadDms()
-        }
         refreshLogin()
     }
 
@@ -942,22 +1061,12 @@ class TabController(
         slot.url = url
         slot.route = decide(slot.tab, url, compiled, slot.surface).route
         if (slot.surface == Surface.FEED) eval(slot.web, "setStrip(${stripFor(slot)})")
-        refreshing = false
-        slot.swipe?.isRefreshing = false
-        if (slot.tab == Tab.HOME) {
-            homeLoaded = true
-            maybePreloadDms()
-        }
         refreshLogin()
         publish()
     }
 
     private fun onProgress(slot: Slot, progress: Int) {
         slot.progress = progress
-        if (progress >= 100) {
-            refreshing = false
-            slot.swipe?.isRefreshing = false
-        }
         if (slot.tab == current) publish()
     }
 
@@ -983,11 +1092,25 @@ class TabController(
             slot.swipe?.isRefreshing = false
             return
         }
-        refreshing = true
+        startRefresh(slot)
         slot.ready = false
         slot.web?.reload()
         if (slot.surface == Surface.FEED) stories.web?.reload()
         publish()
+    }
+
+    private fun startRefresh(slot: Slot) {
+        refreshing = true
+        refreshSlot = slot
+        main.removeCallbacks(refreshTimeout)
+        main.postDelayed(refreshTimeout, REFRESH_MAX_MS)
+    }
+
+    private fun endRefresh() {
+        main.removeCallbacks(refreshTimeout)
+        refreshing = false
+        refreshSlot = null
+        for (slot in slots.values) slot.swipe?.isRefreshing = false
     }
 
     private fun onRendererGone(dead: WebView) {
@@ -1010,7 +1133,10 @@ class TabController(
         if (now) {
             Log.i(DMGramApp.TAG, "Logged in")
             createSlot(stories, load = true)
-            maybePreloadDms()
+            // Same as a signed-in launch: DMs wait for the first Following post.
+            homeLoaded = false
+            main.removeCallbacks(preloadDms)
+            main.postDelayed(preloadDms, DM_PRELOAD_MAX_MS)
         } else {
             Log.i(DMGramApp.TAG, "Logged out")
             username = null
@@ -1069,7 +1195,8 @@ class TabController(
         val chrome = visualChrome()
         for (slot in slots.values) {
             slot.swipe?.isEnabled = chrome.pullToRefresh && slot.tab == current && slot.atTop
-            if (slot.tab == current) slot.swipe?.isRefreshing = refreshing
+            // Only the page being refreshed spins, so switching tabs mid-refresh doesn't carry the spinner along.
+            slot.swipe?.isRefreshing = refreshing && slot === refreshSlot
         }
         layoutStrip()
         onChanged()
@@ -1238,5 +1365,18 @@ class TabController(
         private const val REWRITE_GAP_MS = 5_000L
         private const val NOTICE_MS = 2_000L
         private const val BLOCK_GAP_MS = 3_000L
+
+        /** DMs start loading this long after Home's first post is on screen. */
+        private const val DM_PRELOAD_DELAY_MS = 1_500L
+
+        /** ...or this long after launch if Home never reports a post (an empty Following feed). */
+        private const val DM_PRELOAD_MAX_MS = 8_000L
+
+        /** Cold DM link: Home loads this long after the thread is usable, or after HOME_DEFER_MAX_MS. */
+        private const val HOME_AFTER_DM_MS = 1_000L
+        private const val HOME_DEFER_MAX_MS = 5_000L
+
+        /** A refresh spinner never outlives this, even if the page never reports ready. */
+        private const val REFRESH_MAX_MS = 10_000L
     }
 }
